@@ -1,0 +1,100 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email != null;
+    }
+
+    function myEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function editionDoc(editionId) {
+      return get(/databases/$(database)/documents/editions/$(editionId));
+    }
+
+    function isParticipant(editionId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/editions/$(editionId)/participants/$(myEmail()));
+    }
+
+    function isAdmin(editionId) {
+      return isSignedIn() && (
+        // Bootstrap: se a edição ainda não existe ou não tem admins definidos
+        !exists(/databases/$(database)/documents/editions/$(editionId)) ||
+        !(editionDoc(editionId).data.adminEmails is list) ||
+        editionDoc(editionId).data.adminEmails.size() == 0 ||
+        myEmail() in editionDoc(editionId).data.adminEmails ||
+        (
+          exists(/databases/$(database)/documents/editions/$(editionId)/participants/$(myEmail())) &&
+          get(/databases/$(database)/documents/editions/$(editionId)/participants/$(myEmail())).data.isAdmin == true
+        )
+      );
+    }
+
+    function isAllowed(editionId) {
+      return isParticipant(editionId) || isAdmin(editionId);
+    }
+
+    // Fila de e-mails da extensão Trigger Email — somente Cloud Functions (Admin SDK) acessam!
+    match /mail/{mailId} {
+      allow read, write: if false;
+    }
+
+    match /editions/{editionId} {
+      allow read: if isSignedIn();
+      allow create, update: if isAdmin(editionId);
+      allow delete: if false;
+
+      // Participantes
+      match /participants/{participantEmail} {
+        allow read: if isSignedIn();
+        allow create, delete: if isAdmin(editionId);
+        allow update: if isAdmin(editionId) || (
+          isSignedIn() &&
+          participantEmail == myEmail() &&
+          // Participante comum não pode se promover a admin
+          (!('isAdmin' in request.resource.data) || request.resource.data.isAdmin == resource.data.isAdmin)
+        );
+      }
+
+      // Restrições do sorteio (ex: casais)
+      match /exclusions/{exclusionId} {
+        allow read: if isAllowed(editionId);
+        allow create, update, delete: if isAdmin(editionId);
+      }
+
+      // Lista de presentes (visível para todos os participantes, sem limite de itens)
+      match /wishlists/{itemId} {
+        allow read: if isAllowed(editionId);
+        allow create: if isAllowed(editionId) && request.resource.data.ownerEmail == myEmail();
+        allow update, delete: if isAllowed(editionId) && (
+          resource.data.ownerEmail == myEmail() || isAdmin(editionId)
+        );
+      }
+
+      // Mural da família
+      match /wall_messages/{msgId} {
+        allow read: if isAllowed(editionId);
+        allow create: if isAllowed(editionId) && request.resource.data.authorEmail == myEmail();
+        allow update: if isAllowed(editionId); // permite reações com emoji
+        allow delete: if isAllowed(editionId) && (
+          resource.data.authorEmail == myEmail() || isAdmin(editionId)
+        );
+      }
+
+      // Mapa interno do sorteio — NUNCA legível pelo cliente (nem pelo admin!)
+      match /private_draw/{docId} {
+        allow read, write: if false;
+      }
+
+      // Caixas individuais de cada participante (quem tirou + recados secretos)
+      // Apenas o próprio participante lê a sua caixa; apenas Cloud Functions escrevem!
+      match /mailboxes/{userEmail}/{subcol}/{docId} {
+        allow read: if isSignedIn() && userEmail == myEmail();
+        allow write: if false;
+      }
+    }
+  }
+}
